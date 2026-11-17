@@ -1,27 +1,57 @@
 import { z } from 'zod';
-import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import type { Maxclicks } from 'maxclicks';
-import { jsonResult, pageResult, runTool, textResult } from './helpers.js';
-import { limitField, offsetField } from './shared.js';
+import type { ToolRegistry } from '../toolCalls.js';
+import { jsonResult, pageResult, runIdempotentTool, runTool } from './helpers.js';
+import {
+  idempotencyKeyField,
+  limitField,
+  offsetField,
+  pageInput,
+  readOnlyAnnotations,
+} from './shared.js';
 
 const idField = z.string().describe('The workflow id.');
 
-export function registerWorkflowTools(server: McpServer, client: () => Maxclicks): void {
+const triggerWorkflowInput = z.object({
+  reference: z.string().describe('The incoming-webhook step reference id.'),
+  body: z.record(z.unknown()).optional().describe('The run input.'),
+  idempotencyKey: idempotencyKeyField,
+});
+const workflowInput = z.object({ id: idField });
+const workflowActionInput = z.object({ id: idField, idempotencyKey: idempotencyKeyField });
+const workflowRunsInput = z.object({ id: idField, limit: limitField, offset: offsetField });
+const workflowRunInput = z.object({
+  id: idField,
+  runId: z.string().describe('The workflow run id.'),
+  historyBefore: z
+    .number()
+    .int()
+    .min(0)
+    .optional()
+    .describe(
+      'Return only history entries below this index: the previous `nextHistoryBeforeIndex`.'
+    ),
+});
+
+export function registerWorkflowTools(server: ToolRegistry, client: () => Maxclicks): void {
   server.registerTool(
     'trigger_workflow',
     {
       title: 'Trigger workflow',
       description:
-        'Start a workflow run through its incoming-webhook step. The body is validated server-side against the step configured JSON schema.',
-      inputSchema: {
-        reference: z.string().describe('The incoming-webhook step reference id.'),
-        body: z.record(z.unknown()).optional().describe('The run input payload.'),
+        'Start a workflow run through its incoming-webhook step. `body` is validated against the JSON schema configured on that step. A run can send email and call external services.',
+      inputSchema: triggerWorkflowInput,
+      annotations: {
+        readOnlyHint: false,
+        destructiveHint: false,
+        idempotentHint: false,
+        openWorldHint: true,
       },
     },
     (args) =>
-      runTool(async () => {
-        await client().workflows.trigger(args.reference, args.body ?? {});
-        return textResult(`Workflow triggered for reference ${args.reference}.`);
+      runIdempotentTool(args.idempotencyKey, async (idempotencyKey) => {
+        await client().workflows.trigger(args.reference, args.body ?? {}, { idempotencyKey });
+        return { reference: args.reference, triggered: true };
       })
   );
 
@@ -29,8 +59,9 @@ export function registerWorkflowTools(server: McpServer, client: () => Maxclicks
     'list_workflows',
     {
       title: 'List workflows',
-      description: 'List the space workflows. Paginated.',
-      inputSchema: { limit: limitField, offset: offsetField },
+      description: "List the workspace's workflows.",
+      inputSchema: pageInput,
+      annotations: readOnlyAnnotations,
     },
     (args) => runTool(async () => pageResult(await client().workflows.list(args)))
   );
@@ -39,8 +70,9 @@ export function registerWorkflowTools(server: McpServer, client: () => Maxclicks
     'get_workflow',
     {
       title: 'Get workflow',
-      description: 'Fetch a workflow by id.',
-      inputSchema: { id: idField },
+      description: 'Get a workflow by id.',
+      inputSchema: workflowInput,
+      annotations: readOnlyAnnotations,
     },
     (args) => runTool(async () => jsonResult(await client().workflows.get(args.id)))
   );
@@ -50,43 +82,71 @@ export function registerWorkflowTools(server: McpServer, client: () => Maxclicks
     {
       title: 'Pause workflow',
       description:
-        'Pause a workflow so no new runs start; in-flight runs finish normally. Returns the updated workflow.',
-      inputSchema: { id: idField },
+        'Pause a workflow so no new runs start; runs in progress finish. Returns the updated workflow.',
+      inputSchema: workflowActionInput,
+      annotations: {
+        readOnlyHint: false,
+        destructiveHint: false,
+        idempotentHint: true,
+        openWorldHint: false,
+      },
     },
-    (args) => runTool(async () => jsonResult(await client().workflows.pause(args.id)))
+    (args) =>
+      runIdempotentTool(args.idempotencyKey, (idempotencyKey) =>
+        client().workflows.pause(args.id, { idempotencyKey })
+      )
   );
 
   server.registerTool(
     'unpause_workflow',
     {
       title: 'Unpause workflow',
-      description: 'Unpause a workflow so new runs can start again. Returns the updated workflow.',
-      inputSchema: { id: idField },
+      description:
+        'Resume a paused workflow so new runs start again; its runs can send email. Returns the updated workflow.',
+      inputSchema: workflowActionInput,
+      annotations: {
+        readOnlyHint: false,
+        destructiveHint: true,
+        idempotentHint: true,
+        openWorldHint: true,
+      },
     },
-    (args) => runTool(async () => jsonResult(await client().workflows.unpause(args.id)))
+    (args) =>
+      runIdempotentTool(args.idempotencyKey, (idempotencyKey) =>
+        client().workflows.unpause(args.id, { idempotencyKey })
+      )
   );
 
   server.registerTool(
     'list_workflow_runs',
     {
       title: 'List workflow runs',
-      description: 'List a workflow runs. Paginated.',
-      inputSchema: { id: idField, limit: limitField, offset: offsetField },
+      description: "List a workflow's runs.",
+      inputSchema: workflowRunsInput,
+      annotations: readOnlyAnnotations,
     },
-    (args) =>
-      runTool(async () => {
-        const { id, ...params } = args;
-        return pageResult(await client().workflows.listRuns(id, params));
-      })
+    (args) => {
+      const { id, ...parameters } = args;
+      return runTool(async () => pageResult(await client().workflows.listRuns(id, parameters)));
+    }
   );
 
   server.registerTool(
     'get_workflow_run',
     {
       title: 'Get workflow run',
-      description: 'Fetch a single run of a workflow by run id.',
-      inputSchema: { id: idField, runId: z.string().describe('The workflow run id.') },
+      description:
+        "Get one run of a workflow with its latest 100 history entries. To read older entries, call again with the run's `nextHistoryBeforeIndex` as `historyBefore`.",
+      inputSchema: workflowRunInput,
+      annotations: readOnlyAnnotations,
     },
-    (args) => runTool(async () => jsonResult(await client().workflows.getRun(args.id, args.runId)))
+    (args) =>
+      runTool(async () =>
+        jsonResult(
+          await client().workflows.getRun(args.id, args.runId, {
+            historyBefore: args.historyBefore,
+          })
+        )
+      )
   );
 }

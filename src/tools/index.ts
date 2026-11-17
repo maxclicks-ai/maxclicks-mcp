@@ -1,5 +1,5 @@
-import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import type { Maxclicks } from 'maxclicks';
+import type { ToolRegistry } from '../toolCalls.js';
 import { registerAttributeTools } from './attributes.js';
 import { registerBroadcastTools } from './broadcasts.js';
 import { registerDomainTools } from './domains.js';
@@ -15,7 +15,9 @@ import { registerTopicTools } from './topics.js';
 import { registerWebhookTools } from './webhooks.js';
 import { registerWorkflowTools } from './workflows.js';
 
-export function registerAllTools(server: McpServer, client: () => Maxclicks): void {
+export { adminToolNames } from './suppressions.js';
+
+export function registerAllTools(server: ToolRegistry, client: () => Maxclicks): void {
   registerMetaTools(server, client);
   registerSchemaTools(server, client);
   registerAttributeTools(server, client);

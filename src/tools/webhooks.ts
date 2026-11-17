@@ -1,17 +1,22 @@
 import { z } from 'zod';
-import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import type { Maxclicks } from 'maxclicks';
-import { jsonResult, pageResult, runTool } from './helpers.js';
-import { limitField, offsetField } from './shared.js';
+import type { ToolRegistry } from '../toolCalls.js';
+import { jsonResult, pageResult, runIdempotentTool, runTool } from './helpers.js';
+import { idempotencyKeyField, pageInput, readOnlyAnnotations } from './shared.js';
 
-const triggerField = z.enum([
-  'contact upserted',
-  'contact deleted',
-  'object upserted',
-  'object deleted',
-  'event fired',
-  'email event',
-]);
+const idField = z.string().describe('The webhook id.');
+const urlField = z.string().url().describe('The URL the webhook posts to.');
+
+const triggerField = z
+  .enum([
+    'contact upserted',
+    'contact deleted',
+    'object upserted',
+    'object deleted',
+    'event fired',
+    'email event',
+  ])
+  .describe('What makes the webhook post.');
 
 const emailEventTypesField = z
   .array(
@@ -29,7 +34,9 @@ const emailEventTypesField = z
       'delivery delayed',
     ])
   )
-  .describe('Required and non-empty only when trigger is "email event".');
+  .describe(
+    'The email events to post. Required, and not empty, only when the trigger is "email event".'
+  );
 
 const conditionField = z
   .union([
@@ -37,22 +44,44 @@ const conditionField = z
     z.object({ type: z.literal('segment'), segmentId: z.string() }),
     z.object({
       type: z.literal('custom filter'),
-      requirements: z.string().describe('Natural-language description of the filter criteria.'),
+      requirements: z.string().describe('A plain-language description of the filter.'),
     }),
   ])
   .describe(
-    'Delivery condition. Defaults to { type: "none" }. A "custom filter" is AI-generated from requirements (billed, "ai" rate bucket).'
+    'Which records the webhook posts for. Defaults to { type: "none" }. A "custom filter" is generated with a model from `requirements` and uses AI credits.'
   );
 
-const idField = z.string().describe('The webhook id.');
+const webhookInput = z.object({ id: idField });
+const createWebhookInput = z.object({
+  url: urlField,
+  trigger: triggerField,
+  emailEventTypes: emailEventTypesField.optional(),
+  schemaId: z
+    .string()
+    .nullable()
+    .optional()
+    .describe('The schema id or slug. Required for every trigger except "email event".'),
+  condition: conditionField.optional(),
+  idempotencyKey: idempotencyKeyField,
+});
+const updateWebhookInput = z.object({
+  id: idField,
+  url: urlField.optional(),
+  emailEventTypes: emailEventTypesField.optional(),
+  condition: conditionField.optional(),
+  status: z.enum(['live', 'paused']).optional().describe('live posts; paused does not.'),
+  idempotencyKey: idempotencyKeyField,
+});
+const webhookActionInput = z.object({ id: idField, idempotencyKey: idempotencyKeyField });
 
-export function registerWebhookTools(server: McpServer, client: () => Maxclicks): void {
+export function registerWebhookTools(server: ToolRegistry, client: () => Maxclicks): void {
   server.registerTool(
     'list_webhooks',
     {
       title: 'List webhooks',
-      description: 'List the space outgoing webhooks, newest first.',
-      inputSchema: { limit: limitField, offset: offsetField },
+      description: "List the workspace's outgoing webhooks, newest first.",
+      inputSchema: pageInput,
+      annotations: readOnlyAnnotations,
     },
     (args) => runTool(async () => pageResult(await client().webhooks.list(args)))
   );
@@ -61,8 +90,9 @@ export function registerWebhookTools(server: McpServer, client: () => Maxclicks)
     'get_webhook',
     {
       title: 'Get webhook',
-      description: 'Fetch a webhook by id.',
-      inputSchema: { id: idField },
+      description: 'Get a webhook by id.',
+      inputSchema: webhookInput,
+      annotations: readOnlyAnnotations,
     },
     (args) => runTool(async () => jsonResult(await client().webhooks.get(args.id)))
   );
@@ -72,20 +102,21 @@ export function registerWebhookTools(server: McpServer, client: () => Maxclicks)
     {
       title: 'Create webhook',
       description:
-        'Create an outgoing webhook. The response includes the signing secret, shown only on create and rotate: save it.',
-      inputSchema: {
-        url: z.string().url(),
-        trigger: triggerField,
-        emailEventTypes: emailEventTypesField.optional(),
-        schemaId: z
-          .string()
-          .nullable()
-          .optional()
-          .describe('Schema id or slug. Required for every trigger except "email event".'),
-        condition: conditionField.optional(),
+        'Create an outgoing webhook that posts workspace data to `url` when its trigger fires. The result includes the signing secret, which is shown only on create and rotate.',
+      inputSchema: createWebhookInput,
+      annotations: {
+        readOnlyHint: false,
+        destructiveHint: false,
+        idempotentHint: false,
+        openWorldHint: true,
       },
     },
-    (args) => runTool(async () => jsonResult(await client().webhooks.create(args)))
+    (args) => {
+      const { idempotencyKey: providedKey, ...parameters } = args;
+      return runIdempotentTool(providedKey, (idempotencyKey) =>
+        client().webhooks.create(parameters, { idempotencyKey })
+      );
+    }
   );
 
   server.registerTool(
@@ -93,39 +124,58 @@ export function registerWebhookTools(server: McpServer, client: () => Maxclicks)
     {
       title: 'Update webhook',
       description:
-        'Update a webhook url, email event types, condition, and/or status. Trigger and schema are not updatable.',
-      inputSchema: {
-        id: idField,
-        url: z.string().url().optional(),
-        emailEventTypes: emailEventTypesField.optional(),
-        condition: conditionField.optional(),
-        status: z.enum(['live', 'paused']).optional(),
+        "Update a webhook's url, email event types, condition or status. Its trigger and schema cannot change.",
+      inputSchema: updateWebhookInput,
+      annotations: {
+        readOnlyHint: false,
+        destructiveHint: true,
+        idempotentHint: true,
+        openWorldHint: false,
       },
     },
-    (args) =>
-      runTool(async () => {
-        const { id, ...params } = args;
-        return jsonResult(await client().webhooks.update(id, params));
-      })
+    (args) => {
+      const { id, idempotencyKey: providedKey, ...parameters } = args;
+      return runIdempotentTool(providedKey, (idempotencyKey) =>
+        client().webhooks.update(id, parameters, { idempotencyKey })
+      );
+    }
   );
 
   server.registerTool(
     'delete_webhook',
     {
       title: 'Delete webhook',
-      description: 'Permanently delete a webhook.',
-      inputSchema: { id: idField },
+      description: 'Delete a webhook permanently.',
+      inputSchema: webhookActionInput,
+      annotations: {
+        readOnlyHint: false,
+        destructiveHint: true,
+        idempotentHint: true,
+        openWorldHint: false,
+      },
     },
-    (args) => runTool(async () => jsonResult(await client().webhooks.delete(args.id)))
+    (args) =>
+      runIdempotentTool(args.idempotencyKey, (idempotencyKey) =>
+        client().webhooks.delete(args.id, { idempotencyKey })
+      )
   );
 
   server.registerTool(
     'rotate_webhook_secret',
     {
       title: 'Rotate webhook secret',
-      description: 'Rotate a webhook signing secret. The old secret stops verifying immediately.',
-      inputSchema: { id: idField },
+      description: "Replace a webhook's signing secret. The old secret stops verifying at once.",
+      inputSchema: webhookActionInput,
+      annotations: {
+        readOnlyHint: false,
+        destructiveHint: true,
+        idempotentHint: false,
+        openWorldHint: false,
+      },
     },
-    (args) => runTool(async () => jsonResult(await client().webhooks.rotateSecret(args.id)))
+    (args) =>
+      runIdempotentTool(args.idempotencyKey, (idempotencyKey) =>
+        client().webhooks.rotateSecret(args.id, { idempotencyKey })
+      )
   );
 }

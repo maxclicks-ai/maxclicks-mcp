@@ -1,12 +1,17 @@
 {
   "version": 3,
-  "summary": "maxclicks exposes an HTTP API and an MCP server for managing contacts, objects, events, email, webhooks, and automation.",
+  "summary": "maxclicks exposes an HTTP API and an MCP server for customer records, events, segments, prepared email, webhooks and workflows in one workspace.",
   "credentials": {
+    "maxclicks_oauth": {
+      "type": "oauth2",
+      "label": "maxclicks OAuth",
+      "setup": "The MCP server at mcp.maxclicks.ai is an OAuth 2.1 protected resource. Its authorization server is api.maxclicks.ai (RFC 9728 metadata at https://mcp.maxclicks.ai/.well-known/oauth-protected-resource/mcp). The MCP client runs the browser sign-in itself: the person picks one workspace and grants Read, Write or Admin."
+    },
     "maxclicks_api_key": {
       "type": "api_key",
       "label": "maxclicks API key",
-      "generateUrl": "https://app.maxclicks.ai/-/settings/developers",
-      "setup": "Create an API key in your space settings and send it as an Authorization bearer token. Keys are scoped to a single space."
+      "generateUrl": "https://app.maxclicks.ai/space/-/settings/developers",
+      "setup": "Create an API key in the workspace under Settings, Developers, API keys (it starts with max_) and send it as an Authorization bearer token. A key belongs to one workspace and acts with its owner's role there."
     }
   },
   "surfaces": [
@@ -14,8 +19,8 @@
       "slug": "maxclicks-api",
       "name": "maxclicks API",
       "type": "http",
-      "docs": "https://docs.maxclicks.ai",
-      "spec": "https://maxclicks.ai/openapi.json",
+      "docs": "https://docs.maxclicks.ai/api",
+      "spec": "https://docs.maxclicks.ai/api-spec/openapi.json",
       "url": "https://api.maxclicks.ai/v1",
       "basis": {
         "via": "declared",
@@ -40,6 +45,18 @@
               "via": "declared",
               "source": "https://maxclicks.ai/.well-known/integrations.json"
             }
+          },
+          {
+            "use": [
+              {
+                "id": "maxclicks_oauth",
+                "mechanics": { "source": "well-known" }
+              }
+            ],
+            "basis": {
+              "via": "declared",
+              "source": "https://maxclicks.ai/.well-known/integrations.json"
+            }
           }
         ]
       }
@@ -48,7 +65,7 @@
       "slug": "maxclicks-mcp-server",
       "name": "maxclicks MCP server",
       "type": "mcp",
-      "docs": "https://docs.maxclicks.ai/mcp",
+      "docs": "https://docs.maxclicks.ai/ai/mcp",
       "url": "https://mcp.maxclicks.ai/mcp",
       "transports": ["streamable-http"],
       "basis": {
@@ -58,6 +75,18 @@
       "auth": {
         "status": "required",
         "entries": [
+          {
+            "use": [
+              {
+                "id": "maxclicks_oauth",
+                "mechanics": { "source": "well-known" }
+              }
+            ],
+            "basis": {
+              "via": "declared",
+              "source": "https://maxclicks.ai/.well-known/integrations.json"
+            }
+          },
           {
             "use": [
               {
@@ -76,7 +105,8 @@
             }
           }
         ]
-      }
+      },
+      "notes": "Hosted remote MCP over Streamable HTTP. Also published on npm: npx -y maxclicks-mcp runs it locally over stdio with an API key in MAXCLICKS_API_KEY."
     }
   ]
 }

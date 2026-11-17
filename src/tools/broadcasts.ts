@@ -1,8 +1,14 @@
 import { z } from 'zod';
-import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import type { Maxclicks } from 'maxclicks';
-import { jsonResult, pageResult, runTool } from './helpers.js';
-import { limitField, offsetField } from './shared.js';
+import type { ToolRegistry } from '../toolCalls.js';
+import { jsonResult, pageResult, runIdempotentTool, runTool } from './helpers.js';
+import {
+  idempotencyKeyField,
+  limitField,
+  offsetField,
+  pageInput,
+  readOnlyAnnotations,
+} from './shared.js';
 
 const idField = z.string().describe('The broadcast id.');
 
@@ -12,22 +18,37 @@ const audienceField = z
     z.object({ type: z.literal('segment'), segmentId: z.string().describe('The segment id.') }),
   ])
   .describe(
-    'The audience. `all` targets every contact in the schema; `segment` targets a segment. A `custom filter` audience is authored in the maxclicks app and cannot be set here.'
+    'The audience: `all` targets every contact in the schema, `segment` one segment. A `custom filter` audience is authored in the maxclicks app and cannot be set here.'
   );
 
-const scheduledForField = z
-  .string()
-  .nullable()
-  .optional()
-  .describe('ISO 8601 timestamp to send at. Null or omitted leaves the broadcast unscheduled.');
+const broadcastInput = z.object({ id: idField });
+const updateBroadcastInput = z.object({
+  id: idField,
+  name: z.string().nullable().optional().describe('The broadcast name.'),
+  description: z.string().nullable().optional().describe('An internal description.'),
+  audience: audienceField.optional(),
+  scheduledFor: z
+    .string()
+    .nullable()
+    .optional()
+    .describe('ISO 8601 time to send at. Null or omitted leaves the broadcast unscheduled.'),
+  idempotencyKey: idempotencyKeyField,
+});
+const sendBroadcastInput = z.object({
+  id: idField,
+  scheduledFor: z.string().optional().describe('ISO 8601 time to send at. Omit it to send now.'),
+  idempotencyKey: idempotencyKeyField,
+});
+const broadcastRunsInput = z.object({ id: idField, limit: limitField, offset: offsetField });
 
-export function registerBroadcastTools(server: McpServer, client: () => Maxclicks): void {
+export function registerBroadcastTools(server: ToolRegistry, client: () => Maxclicks): void {
   server.registerTool(
     'list_broadcasts',
     {
       title: 'List broadcasts',
-      description: "List the space's broadcasts, newest first. Paginated.",
-      inputSchema: { limit: limitField, offset: offsetField },
+      description: "List the workspace's broadcasts, newest first.",
+      inputSchema: pageInput,
+      annotations: readOnlyAnnotations,
     },
     (args) => runTool(async () => pageResult(await client().broadcasts.list(args)))
   );
@@ -36,8 +57,9 @@ export function registerBroadcastTools(server: McpServer, client: () => Maxclick
     'get_broadcast',
     {
       title: 'Get broadcast',
-      description: 'Fetch a broadcast by id.',
-      inputSchema: { id: idField },
+      description: 'Get a broadcast by id.',
+      inputSchema: broadcastInput,
+      annotations: readOnlyAnnotations,
     },
     (args) => runTool(async () => jsonResult(await client().broadcasts.get(args.id)))
   );
@@ -47,20 +69,21 @@ export function registerBroadcastTools(server: McpServer, client: () => Maxclick
     {
       title: 'Update broadcast',
       description:
-        'Partially update a broadcast. Rejected once sending has started. An explicit null clears a nullable field.',
-      inputSchema: {
-        id: idField,
-        name: z.string().nullable().optional().describe('Human-readable name.'),
-        description: z.string().nullable().optional().describe('Internal description.'),
-        audience: audienceField.optional(),
-        scheduledFor: scheduledForField,
+        "Update a broadcast's name, description, audience or schedule. Refused once sending has started. An explicit null clears a nullable field.",
+      inputSchema: updateBroadcastInput,
+      annotations: {
+        readOnlyHint: false,
+        destructiveHint: true,
+        idempotentHint: true,
+        openWorldHint: false,
       },
     },
-    (args) =>
-      runTool(async () => {
-        const { id, ...params } = args;
-        return jsonResult(await client().broadcasts.update(id, params));
-      })
+    (args) => {
+      const { id, idempotencyKey: providedKey, ...parameters } = args;
+      return runIdempotentTool(providedKey, (idempotencyKey) =>
+        client().broadcasts.update(id, parameters, { idempotencyKey })
+      );
+    }
   );
 
   server.registerTool(
@@ -68,28 +91,30 @@ export function registerBroadcastTools(server: McpServer, client: () => Maxclick
     {
       title: 'Send broadcast',
       description:
-        'Send a broadcast. Moves it to "send now", or "send at" when scheduledFor is given. Sending itself is asynchronous.',
-      inputSchema: {
-        id: idField,
-        scheduledFor: z
-          .string()
-          .optional()
-          .describe('ISO 8601 timestamp to send at. Omit to send now.'),
+        'Send a broadcast now, or at `scheduledFor`. It emails every contact in its audience, and sent email cannot be recalled. Sending is asynchronous: follow it with get_broadcast, list_broadcast_runs and get_broadcast_metrics.',
+      inputSchema: sendBroadcastInput,
+      annotations: {
+        readOnlyHint: false,
+        destructiveHint: true,
+        idempotentHint: false,
+        openWorldHint: true,
       },
     },
-    (args) =>
-      runTool(async () => {
-        const { id, ...params } = args;
-        return jsonResult(await client().broadcasts.send(id, params));
-      })
+    (args) => {
+      const { id, idempotencyKey: providedKey, ...parameters } = args;
+      return runIdempotentTool(providedKey, (idempotencyKey) =>
+        client().broadcasts.send(id, parameters, { idempotencyKey })
+      );
+    }
   );
 
   server.registerTool(
     'list_broadcast_runs',
     {
       title: 'List broadcast runs',
-      description: "List a broadcast's runs, one reduced record per recipient contact. Paginated.",
-      inputSchema: { id: idField, limit: limitField, offset: offsetField },
+      description: "List a broadcast's runs, one reduced record per recipient contact.",
+      inputSchema: broadcastRunsInput,
+      annotations: readOnlyAnnotations,
     },
     (args) =>
       runTool(async () =>
@@ -103,8 +128,9 @@ export function registerBroadcastTools(server: McpServer, client: () => Maxclick
     'get_broadcast_metrics',
     {
       title: 'Get broadcast metrics',
-      description: "Fetch a broadcast's aggregated email metrics.",
-      inputSchema: { id: idField },
+      description: "Get a broadcast's aggregated email metrics.",
+      inputSchema: broadcastInput,
+      annotations: readOnlyAnnotations,
     },
     (args) => runTool(async () => jsonResult(await client().broadcasts.getMetrics(args.id)))
   );

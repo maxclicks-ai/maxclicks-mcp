@@ -1,21 +1,27 @@
-# Production Dockerfile for Maxclicks MCP Server
-FROM node:22-alpine AS builder
+# syntax=docker/dockerfile:1
+# The hosted maxclicks MCP server. Build from the monorepo root:
+#   registry (production): installs the published maxclicks-mcp@MCP_PACKAGE_VERSION from npm.
+#     docker build -f maxclicks-mcp/Dockerfile --build-arg MCP_PACKAGE_VERSION=2.1.0 .
+#   local (local builds and stage rehearsal before publication): installs the tarball that
+#   `npm pack` writes to maxclicks-mcp/maxclicks-mcp-<version>.tgz from the working tree.
+#     (cd maxclicks-mcp && npm pack)
+#     docker build -f maxclicks-mcp/Dockerfile --build-arg MCP_PACKAGE_SOURCE=local --build-arg MCP_PACKAGE_VERSION=2.1.0 .
+ARG MCP_PACKAGE_SOURCE=registry
+ARG MCP_PACKAGE_VERSION=2.1.0
 
+FROM node:22-alpine AS registry-package
+ARG MCP_PACKAGE_VERSION
 WORKDIR /app
+RUN npm install --omit=dev --no-package-lock --no-audit --no-fund "maxclicks-mcp@${MCP_PACKAGE_VERSION}"
 
-# Copy package files and the local maxclicks SDK tarball (see `npm run sdk:link`).
-# Once the SDK is published to npm, drop the tarball and depend on `maxclicks@^1.0.0`.
-COPY maxclicks-mcp/package*.json maxclicks-mcp/tsconfig.json ./
-COPY maxclicks-mcp/maxclicks-1.0.0.tgz ./
+FROM node:22-alpine AS local-package
+ARG MCP_PACKAGE_VERSION
+WORKDIR /app
+COPY maxclicks-mcp/maxclicks-mcp-${MCP_PACKAGE_VERSION}.tgz /tmp/maxclicks-mcp.tgz
+RUN npm install --omit=dev --no-package-lock --no-audit --no-fund /tmp/maxclicks-mcp.tgz \
+    && rm /tmp/maxclicks-mcp.tgz
 
-# Install dependencies
-RUN npm install --production=false
-
-# Copy source files
-COPY maxclicks-mcp/src ./src
-
-# Build and prune dev dependencies
-RUN npm run build && npm prune --production
+FROM ${MCP_PACKAGE_SOURCE}-package AS package
 
 FROM node:22-alpine
 
@@ -25,17 +31,18 @@ RUN apk add --no-cache dumb-init curl && \
     addgroup -g 1001 -S nodejs && \
     adduser -S nodejs -u 1001
 
-COPY --from=builder --chown=nodejs:nodejs /app/node_modules ./node_modules
-COPY --from=builder --chown=nodejs:nodejs /app/build ./build
-COPY --from=builder --chown=nodejs:nodejs /app/package.json ./
+COPY --from=package --chown=nodejs:nodejs /app/node_modules ./node_modules
 
 USER nodejs
+
+ENV NODE_ENV=production \
+    TRANSPORT=http \
+    PORT=7004
 
 EXPOSE 7004
 
 HEALTHCHECK --interval=30s --timeout=3s --start-period=10s --retries=3 \
-    CMD curl -f http://localhost:7004/health || exit 1
+    CMD curl -fsS "http://localhost:${PORT}/health" > /dev/null || exit 1
 
-ENV TRANSPORT=http
 ENTRYPOINT ["dumb-init", "--"]
-CMD ["node", "build/index.js"]
+CMD ["node", "node_modules/maxclicks-mcp/build/index.js"]

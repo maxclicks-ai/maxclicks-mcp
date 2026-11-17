@@ -1,42 +1,71 @@
 import { z } from 'zod';
-import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import type { Maxclicks, SuppressionInput } from 'maxclicks';
-import { jsonResult, pageResult, runTool } from './helpers.js';
-import { limitField, offsetField } from './shared.js';
+import type { ToolRegistry } from '../toolCalls.js';
+import { jsonResult, pageResult, runIdempotentTool, runTool } from './helpers.js';
+import {
+  adminPermissionSentence,
+  idempotencyKeyField,
+  limitField,
+  offsetField,
+  readOnlyAnnotations,
+} from './shared.js';
 
-const identifierFilterField = z
-  .string()
-  .optional()
-  .describe('Filter to the suppression(s) for one email address.');
+/** Every Public API suppression endpoint requires the Admin permission, reads included. */
+export const adminToolNames: ReadonlySet<string> = new Set([
+  'list_suppressions',
+  'create_suppression',
+  'delete_suppression',
+  'batch_create_suppressions',
+  'batch_delete_suppressions',
+]);
 
+const identifierField = z.string().describe('The email address to suppress.');
 const reasonField = z
   .enum(['manual', 'legal'])
   .describe(
-    'Why the identifier is suppressed. Only "manual" and "legal" are creatable through the API.'
+    'Why the address is suppressed. Only "manual" and "legal" can be created through the API.'
   );
-
 const notesField = z
   .string()
   .nullable()
   .optional()
-  .describe('Optional free-text note explaining the suppression.');
+  .describe('An optional note that explains the suppression.');
 
-const suppressionInputField = z
-  .object({
-    identifier: z.string().describe('The email address to suppress.'),
-    reason: reasonField,
-    notes: notesField,
-  })
-  .describe('One suppression to create.');
+const listSuppressionsInput = z.object({
+  identifier: z.string().optional().describe('Only the suppressions of this email address.'),
+  limit: limitField,
+  offset: offsetField,
+});
+const suppressionInput = z.object({
+  identifier: identifierField,
+  reason: reasonField,
+  notes: notesField,
+});
+const deleteSuppressionInput = z.object({
+  id: z.string().describe('The suppression id.'),
+  idempotencyKey: idempotencyKeyField,
+});
+const batchCreateSuppressionsInput = z.object({
+  suppressions: z
+    .array(suppressionInput)
+    .min(1)
+    .max(100)
+    .describe('1 to 100 suppressions to create.'),
+  idempotencyKey: idempotencyKeyField,
+});
+const batchDeleteSuppressionsInput = z.object({
+  ids: z.array(z.string()).min(1).max(100).describe('1 to 100 suppression ids to remove.'),
+  idempotencyKey: idempotencyKeyField,
+});
 
-export function registerSuppressionTools(server: McpServer, client: () => Maxclicks): void {
+export function registerSuppressionTools(server: ToolRegistry, client: () => Maxclicks): void {
   server.registerTool(
     'list_suppressions',
     {
       title: 'List suppressions',
-      description:
-        'List the space suppressions (do-not-contact list), newest first, optionally filtered to one email. Requires an admin API key.',
-      inputSchema: { identifier: identifierFilterField, limit: limitField, offset: offsetField },
+      description: `List the workspace's suppressions (addresses it never emails), newest first, optionally for one address. ${adminPermissionSentence}`,
+      inputSchema: listSuppressionsInput,
+      annotations: readOnlyAnnotations,
     },
     (args) => runTool(async () => pageResult(await client().suppressions.list(args)))
   );
@@ -45,12 +74,13 @@ export function registerSuppressionTools(server: McpServer, client: () => Maxcli
     'create_suppression',
     {
       title: 'Create suppression',
-      description:
-        'Suppress an email identifier for the space (do-not-contact). Requires an admin API key.',
-      inputSchema: {
-        identifier: z.string().describe('The email address to suppress.'),
-        reason: reasonField,
-        notes: notesField,
+      description: `Suppress an email address so the workspace never emails it. ${adminPermissionSentence}`,
+      inputSchema: suppressionInput,
+      annotations: {
+        readOnlyHint: false,
+        destructiveHint: false,
+        idempotentHint: true,
+        openWorldHint: false,
       },
     },
     (args) => runTool(async () => jsonResult(await client().suppressions.create(args)))
@@ -60,30 +90,39 @@ export function registerSuppressionTools(server: McpServer, client: () => Maxcli
     'delete_suppression',
     {
       title: 'Delete suppression',
-      description:
-        'Remove a suppression by id, re-allowing communication to that identifier. Requires an admin API key.',
-      inputSchema: { id: z.string().describe('The suppression id.') },
+      description: `Remove a suppression by id, so the address can be emailed again. ${adminPermissionSentence}`,
+      inputSchema: deleteSuppressionInput,
+      annotations: {
+        readOnlyHint: false,
+        destructiveHint: true,
+        idempotentHint: true,
+        openWorldHint: false,
+      },
     },
-    (args) => runTool(async () => jsonResult(await client().suppressions.delete(args.id)))
+    (args) =>
+      runIdempotentTool(args.idempotencyKey, (idempotencyKey) =>
+        client().suppressions.delete(args.id, { idempotencyKey })
+      )
   );
 
   server.registerTool(
     'batch_create_suppressions',
     {
       title: 'Create suppressions (batch)',
-      description:
-        'Bulk-suppress 1 to 100 email identifiers; each item is processed independently. Returns per-item results and a summary. Requires an admin API key.',
-      inputSchema: {
-        suppressions: z
-          .array(suppressionInputField)
-          .min(1)
-          .max(100)
-          .describe('1 to 100 suppressions to create.'),
+      description: `Suppress 1 to 100 email addresses, each processed on its own. Returns a result per item and a summary. ${adminPermissionSentence}`,
+      inputSchema: batchCreateSuppressionsInput,
+      annotations: {
+        readOnlyHint: false,
+        destructiveHint: false,
+        idempotentHint: true,
+        openWorldHint: false,
       },
     },
     (args) =>
-      runTool(async () =>
-        jsonResult(await client().suppressions.batchCreate(args.suppressions as SuppressionInput[]))
+      runIdempotentTool(args.idempotencyKey, (idempotencyKey) =>
+        client().suppressions.batchCreate(args.suppressions as SuppressionInput[], {
+          idempotencyKey,
+        })
       )
   );
 
@@ -91,12 +130,18 @@ export function registerSuppressionTools(server: McpServer, client: () => Maxcli
     'batch_delete_suppressions',
     {
       title: 'Delete suppressions (batch)',
-      description:
-        'Bulk-remove 1 to 100 suppressions by id; each id is gated like the single delete. Returns per-item results and a summary. Requires an admin API key.',
-      inputSchema: {
-        ids: z.array(z.string()).min(1).max(100).describe('1 to 100 suppression ids to remove.'),
+      description: `Remove 1 to 100 suppressions by id, each checked like a single removal, so those addresses can be emailed again. Returns a result per item and a summary. ${adminPermissionSentence}`,
+      inputSchema: batchDeleteSuppressionsInput,
+      annotations: {
+        readOnlyHint: false,
+        destructiveHint: true,
+        idempotentHint: true,
+        openWorldHint: false,
       },
     },
-    (args) => runTool(async () => jsonResult(await client().suppressions.batchDelete(args.ids)))
+    (args) =>
+      runIdempotentTool(args.idempotencyKey, (idempotencyKey) =>
+        client().suppressions.batchDelete(args.ids, { idempotencyKey })
+      )
   );
 }

@@ -1,28 +1,42 @@
 import { z } from 'zod';
-import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import type { Maxclicks } from 'maxclicks';
-import { jsonResult, pageResult, runTool } from './helpers.js';
-import { limitField, offsetField } from './shared.js';
+import type { ToolRegistry } from '../toolCalls.js';
+import { jsonResult, pageResult, runIdempotentTool, runTool } from './helpers.js';
+import {
+  idempotencyKeyField,
+  limitField,
+  offsetField,
+  pageInput,
+  readOnlyAnnotations,
+} from './shared.js';
 
 const idField = z.string().describe('The segment id.');
 
-const nameField = z.string().describe('The segment name, unique within the space.');
+const segmentInput = z.object({ id: idField });
+const createSegmentInput = z.object({
+  name: z.string().describe('The segment name, unique in the workspace.'),
+  description: z
+    .string()
+    .nullable()
+    .optional()
+    .describe('A description for people. Null clears it.'),
+  contactSchema: z.string().describe('The id or slug of the contact schema the segment filters.'),
+  requirements: z
+    .string()
+    .describe('A plain-language description of the contacts the segment should match.'),
+  idempotencyKey: idempotencyKeyField,
+});
+const deleteSegmentInput = z.object({ id: idField, idempotencyKey: idempotencyKeyField });
+const segmentContactsInput = z.object({ id: idField, limit: limitField, offset: offsetField });
 
-const descriptionField = z
-  .string()
-  .nullable()
-  .optional()
-  .describe('A human-readable description. Pass null to clear it.');
-
-const contactSchemaField = z.string().describe('A contact schema id or slug the segment filters.');
-
-export function registerSegmentTools(server: McpServer, client: () => Maxclicks): void {
+export function registerSegmentTools(server: ToolRegistry, client: () => Maxclicks): void {
   server.registerTool(
     'list_segments',
     {
       title: 'List segments',
-      description: 'List the space AI-defined contact filters (segments), newest first.',
-      inputSchema: { limit: limitField, offset: offsetField },
+      description: "List the workspace's segments (saved contact filters), newest first.",
+      inputSchema: pageInput,
+      annotations: readOnlyAnnotations,
     },
     (args) => runTool(async () => pageResult(await client().segments.list(args)))
   );
@@ -31,8 +45,9 @@ export function registerSegmentTools(server: McpServer, client: () => Maxclicks)
     'get_segment',
     {
       title: 'Get segment',
-      description: 'Fetch a segment by id.',
-      inputSchema: { id: idField },
+      description: 'Get a segment by id.',
+      inputSchema: segmentInput,
+      annotations: readOnlyAnnotations,
     },
     (args) => runTool(async () => jsonResult(await client().segments.get(args.id)))
   );
@@ -42,19 +57,21 @@ export function registerSegmentTools(server: McpServer, client: () => Maxclicks)
     {
       title: 'Create segment',
       description:
-        'Generate a contact filter from a natural-language requirements prompt and persist it in one call. Every create is a slow, billed AI call; the response includes a live matchingCount. The generated expression is never returned.',
-      inputSchema: {
-        name: nameField,
-        description: descriptionField,
-        contactSchema: contactSchemaField,
-        requirements: z
-          .string()
-          .describe(
-            'Natural-language description of the filter criteria to generate the condition from.'
-          ),
+        'Create a segment from a plain-language description of the contacts it should match. A model generates the filter, which is slow and uses AI credits; the result includes the live `matchingCount`. The generated filter expression is never returned.',
+      inputSchema: createSegmentInput,
+      annotations: {
+        readOnlyHint: false,
+        destructiveHint: false,
+        idempotentHint: false,
+        openWorldHint: false,
       },
     },
-    (args) => runTool(async () => jsonResult(await client().segments.create(args)))
+    (args) => {
+      const { idempotencyKey: providedKey, ...parameters } = args;
+      return runIdempotentTool(providedKey, (idempotencyKey) =>
+        client().segments.create(parameters, { idempotencyKey })
+      );
+    }
   );
 
   server.registerTool(
@@ -62,10 +79,19 @@ export function registerSegmentTools(server: McpServer, client: () => Maxclicks)
     {
       title: 'Delete segment',
       description:
-        'Permanently delete a segment. Rejected if it is in use as an audience, trigger, or condition, or referenced by other entities.',
-      inputSchema: { id: idField },
+        'Delete a segment permanently. Refused while it is used as an audience, a trigger or a condition, or referenced by another entity.',
+      inputSchema: deleteSegmentInput,
+      annotations: {
+        readOnlyHint: false,
+        destructiveHint: true,
+        idempotentHint: true,
+        openWorldHint: false,
+      },
     },
-    (args) => runTool(async () => jsonResult(await client().segments.delete(args.id)))
+    (args) =>
+      runIdempotentTool(args.idempotencyKey, (idempotencyKey) =>
+        client().segments.delete(args.id, { idempotencyKey })
+      )
   );
 
   server.registerTool(
@@ -73,8 +99,9 @@ export function registerSegmentTools(server: McpServer, client: () => Maxclicks)
     {
       title: 'Count segment contacts',
       description:
-        "Return the segment live matching contact count and the schema's total contact count.",
-      inputSchema: { id: idField },
+        "Count the contacts a segment matches now, with its contact schema's total contact count.",
+      inputSchema: segmentInput,
+      annotations: readOnlyAnnotations,
     },
     (args) => runTool(async () => jsonResult(await client().segments.count(args.id)))
   );
@@ -84,13 +111,13 @@ export function registerSegmentTools(server: McpServer, client: () => Maxclicks)
     {
       title: 'List segment contacts',
       description:
-        'List the contacts currently matching the segment, paginated. limit is hard-capped at 100 server-side.',
-      inputSchema: { id: idField, limit: limitField, offset: offsetField },
+        'List the contacts a segment matches now, one page at a time. The API caps `limit` at 100 here.',
+      inputSchema: segmentContactsInput,
+      annotations: readOnlyAnnotations,
     },
-    (args) =>
-      runTool(async () => {
-        const { id, ...params } = args;
-        return pageResult(await client().segments.listContacts(id, params));
-      })
+    (args) => {
+      const { id, ...parameters } = args;
+      return runTool(async () => pageResult(await client().segments.listContacts(id, parameters)));
+    }
   );
 }

@@ -1,20 +1,20 @@
-import { randomUUID } from 'node:crypto';
+import type { Server } from 'node:http';
+import { setTimeout as delay } from 'node:timers/promises';
 import cors from 'cors';
-import express, { type Request, type Response } from 'express';
-import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
+import express, { type NextFunction, type Request, type Response } from 'express';
+import { hostHeaderValidation } from '@modelcontextprotocol/sdk/server/middleware/hostHeaderValidation.js';
 import { isInitializeRequest } from '@modelcontextprotocol/sdk/types.js';
-import { Maxclicks, MaxclicksAuthenticationError } from 'maxclicks';
-import { type Credential, extractBearerToken, verifyCredential } from '../auth.js';
+import {
+  type Credential,
+  extractBearerToken,
+  getRequesterAddress,
+  verifyCredential,
+} from '../auth.js';
 import { config } from '../config.js';
-import { buildServer } from '../server.js';
-import { SERVER_CARD } from '../serverCard.js';
-
-interface Session {
-  readonly transport: StreamableHTTPServerTransport;
-  readonly apiKeyId: string;
-  /** Replaced whenever the client presents a refreshed token, so tool calls never use an expired one. */
-  readonly connection: { client: Maxclicks; token: string };
-}
+import { collectProcessMetrics, metrics, metricsRegistry } from '../metrics.js';
+import { buildServerCard } from '../serverCard.js';
+import { adminToolNames } from '../tools/index.js';
+import { SessionStore } from './sessions.js';
 
 function rpcError(message: string): {
   jsonrpc: '2.0';
@@ -22,6 +22,17 @@ function rpcError(message: string): {
   id: null;
 } {
   return { jsonrpc: '2.0', error: { code: -32000, message }, id: null };
+}
+
+function callsAdminTool(body: unknown): boolean {
+  const messages: readonly unknown[] = Array.isArray(body) ? body : [body];
+  return messages.some((message) => {
+    if (message === null || typeof message !== 'object') return false;
+    const { method, params } = message as { method?: unknown; params?: unknown };
+    if (method !== 'tools/call' || params === null || typeof params !== 'object') return false;
+    const { name } = params as { name?: unknown };
+    return typeof name === 'string' && adminToolNames.has(name);
+  });
 }
 
 /**
@@ -32,25 +43,81 @@ function rpcError(message: string): {
 export async function startHttp(options: {
   port: number;
   host: string;
-  baseUrl?: string;
+  apiBaseUrl: string;
 }): Promise<void> {
-  const app = express();
-  app.use(cors({ exposedHeaders: ['mcp-session-id', 'WWW-Authenticate'] }));
-  app.use(express.json({ limit: '10mb' }));
-
-  const sessions = new Map<string, Session>();
+  const authorizationServer = config.authorizationServerUrl;
+  if (authorizationServer === null)
+    throw new Error(
+      'MCP_AUTHORIZATION_SERVER_URL is required when MCP_PUBLIC_URL is set. Set it to the origin of the maxclicks authorization server that issues tokens for this resource: https://api.maxclicks.ai in production, http://localhost:7002 in local development.'
+    );
   const publicUrl = new URL(config.publicUrl);
+  if (!config.allowedHosts.includes(publicUrl.hostname.toLowerCase()))
+    throw new Error(
+      `MCP_ALLOWED_HOSTS must include ${publicUrl.hostname}, the host of MCP_PUBLIC_URL, or no client can reach this server.`
+    );
+
   const resourceMetadataPath = `/.well-known/oauth-protected-resource${publicUrl.pathname}`;
   const resourceMetadataUrl = new URL(resourceMetadataPath, publicUrl).href;
-  const authorizationServer = new URL(options.baseUrl ?? config.defaultApiBaseUrl).origin;
+  const serverCard = buildServerCard(config.publicUrl);
+  const routes = new Set([
+    '/mcp',
+    '/health',
+    '/metrics',
+    '/.well-known/mcp/server-card.json',
+    '/mcp/server-card',
+    '/.well-known/oauth-protected-resource',
+    resourceMetadataPath,
+  ]);
+
+  collectProcessMetrics();
+  const sessions = new SessionStore(options.apiBaseUrl);
+  let draining = false;
+  let activeRequests = 0;
+  let onDrained: (() => void) | null = null;
+
+  const app = express();
+  app.disable('x-powered-by');
+
+  app.use((req, res, next) => {
+    res.once('close', () =>
+      metrics.httpRequests.inc({
+        route: routes.has(req.path) ? req.path : 'other',
+        method: req.method,
+        status: String(res.statusCode),
+      })
+    );
+    next();
+  });
+  app.use(hostHeaderValidation(config.allowedHosts));
+  app.use((req, res, next) => {
+    if (draining) {
+      res.set('Connection', 'close').set('Retry-After', '5');
+      res.status(503).json(rpcError('The server is restarting. Retry shortly.'));
+      return;
+    }
+    if (req.method === 'GET' && req.path === '/mcp') return next();
+    activeRequests++;
+    res.once('close', () => {
+      activeRequests--;
+      if (activeRequests === 0) onDrained?.();
+    });
+    next();
+  });
+  app.use(cors({ exposedHeaders: ['mcp-session-id', 'WWW-Authenticate', 'Retry-After'] }));
+  app.use(express.json({ limit: config.maximumRequestBodyBytes }));
 
   app.get('/health', (_req, res) => {
     res.json({ status: 'ok' });
   });
 
+  app.get('/metrics', async (_req, res) => {
+    res.set('Content-Type', metricsRegistry.contentType).set('Cache-Control', 'no-store');
+    res.send(await metricsRegistry.metrics());
+  });
+
   const sendServerCard = (_req: Request, res: Response): void => {
     res.set('Cache-Control', `public, max-age=${config.metadataCacheSeconds}`);
-    res.json(SERVER_CARD);
+    res.json(serverCard);
   };
   app.get('/.well-known/mcp/server-card.json', sendServerCard);
   app.get('/mcp/server-card', sendServerCard);
@@ -86,56 +153,92 @@ export async function startHttp(options: {
 
   const authenticate = async (req: Request, res: Response): Promise<Credential | null> => {
     const token = extractBearerToken(req);
-    if (!token) {
+    if (token === null) {
+      metrics.authenticationFailures.inc({ reason: 'missing' });
       challenge(res, null);
       return null;
     }
-    try {
-      const credential = await verifyCredential(token, options.baseUrl);
-      if (credential.oauth !== null && credential.oauth.resource !== config.publicUrl) {
-        challenge(res, {
-          code: 'invalid_token',
-          description: 'This token was issued for a different resource.',
-        });
-        return null;
-      }
-      return credential;
-    } catch (error) {
-      if (error instanceof MaxclicksAuthenticationError) {
+
+    const check = await verifyCredential(token, getRequesterAddress(req), options.apiBaseUrl);
+    switch (check.outcome) {
+      case 'verified':
+        if (
+          check.credential.oauth !== null &&
+          check.credential.oauth.resource !== config.publicUrl
+        ) {
+          metrics.authenticationFailures.inc({ reason: 'wrong_resource' });
+          challenge(res, {
+            code: 'invalid_token',
+            description: 'This token was issued for a different resource.',
+          });
+          return null;
+        }
+        return check.credential;
+
+      case 'rejected':
+        metrics.authenticationFailures.inc({ reason: 'rejected' });
         challenge(res, { code: 'invalid_token', description: 'The token is invalid or expired.' });
         return null;
-      }
-      res.status(502).json(rpcError('Could not reach the maxclicks API.'));
-      return null;
+
+      case 'throttled':
+        metrics.authenticationFailures.inc({ reason: 'throttled' });
+        res
+          .status(429)
+          .set('Retry-After', String(check.retryAfterSeconds))
+          .json(
+            rpcError(
+              'Too many requests with invalid credentials came from this address. Retry after the number of seconds in Retry-After.'
+            )
+          );
+        return null;
+
+      case 'unavailable':
+        metrics.authenticationFailures.inc({ reason: 'unavailable' });
+        res
+          .status(502)
+          .json(
+            rpcError('Could not reach the maxclicks API to verify the credential. Retry shortly.')
+          );
+        return null;
     }
   };
 
-  /** A session answers only the credential that opened it; to anyone else it does not exist. */
-  const findSession = (req: Request, credential: Credential): Session | null => {
-    const sessionId = req.header('mcp-session-id');
-    const session = sessionId ? sessions.get(sessionId) : undefined;
-    if (!session || session.apiKeyId !== credential.apiKeyId) return null;
-    if (session.connection.token !== credential.token) {
-      session.connection.client = new Maxclicks({
-        apiKey: credential.token,
-        baseUrl: options.baseUrl,
-      });
-      session.connection.token = credential.token;
-    }
-    return session;
+  /** OAuth scopes narrow a connection, and suppressions need Admin, so a client is told to step up first. */
+  const challengeMissingAdminScope = (res: Response, credential: Credential): boolean => {
+    if (credential.oauth === null || credential.oauth.scopes.includes('admin')) return false;
+    const scopes = config.scopes.supported.filter(
+      (scope) => scope === 'admin' || credential.oauth?.scopes.includes(scope)
+    );
+    metrics.scopeChallenges.inc({ scope: 'admin' });
+    res
+      .status(403)
+      .set(
+        'WWW-Authenticate',
+        `Bearer error="insufficient_scope", scope="${scopes.join(' ')}", resource_metadata="${resourceMetadataUrl}", error_description="Suppression tools require the admin scope."`
+      )
+      .json(
+        rpcError(
+          "Suppression tools need the Admin permission, which this connection was not granted. Connect again and grant Admin, or use an admin's API key."
+        )
+      );
+    return true;
   };
 
-  const handlePost = async (req: Request, res: Response): Promise<void> => {
+  app.post('/mcp', async (req, res) => {
     try {
       const credential = await authenticate(req, res);
       if (!credential) return;
 
-      if (req.header('mcp-session-id')) {
-        const session = findSession(req, credential);
-        if (!session) {
-          res.status(404).json(rpcError('Unknown session.'));
+      const sessionId = req.header('mcp-session-id');
+      if (sessionId !== undefined) {
+        const session = sessions.find(sessionId, credential);
+        if (session === null) {
+          res
+            .status(404)
+            .json(rpcError('Session not found. Start a new session with an initialize request.'));
           return;
         }
+        if (callsAdminTool(req.body) && challengeMissingAdminScope(res, credential)) return;
         await session.transport.handleRequest(req, res, req.body);
         return;
       }
@@ -147,34 +250,22 @@ export async function startHttp(options: {
         return;
       }
 
-      const connection = {
-        client: new Maxclicks({ apiKey: credential.token, baseUrl: options.baseUrl }),
-        token: credential.token,
-      };
-      const server = buildServer(() => connection.client);
-      const transport = new StreamableHTTPServerTransport({
-        sessionIdGenerator: () => randomUUID(),
-        onsessioninitialized: (id) => {
-          sessions.set(id, { transport, apiKeyId: credential.apiKeyId, connection });
-        },
-      });
-      transport.onclose = () => {
-        if (transport.sessionId) sessions.delete(transport.sessionId);
-      };
+      const { server, transport } = sessions.open(credential);
       await server.connect(transport);
       await transport.handleRequest(req, res, req.body);
     } catch (error) {
       console.error('MCP POST error:', error);
       if (!res.headersSent) res.status(500).json(rpcError('Internal server error.'));
     }
-  };
+  });
 
-  const handleSession = async (req: Request, res: Response): Promise<void> => {
+  const handleSessionRequest = async (req: Request, res: Response): Promise<void> => {
     try {
       const credential = await authenticate(req, res);
       if (!credential) return;
-      const session = findSession(req, credential);
-      if (!session) {
+      const sessionId = req.header('mcp-session-id');
+      const session = sessionId === undefined ? null : sessions.find(sessionId, credential);
+      if (session === null) {
         res.status(404).end();
         return;
       }
@@ -184,15 +275,55 @@ export async function startHttp(options: {
       if (!res.headersSent) res.status(500).end();
     }
   };
+  app.get('/mcp', handleSessionRequest);
+  app.delete('/mcp', handleSessionRequest);
 
-  app.post('/mcp', handlePost);
-  app.get('/mcp', handleSession);
-  app.delete('/mcp', handleSession);
+  app.use((error: unknown, _req: Request, res: Response, next: NextFunction) => {
+    if (res.headersSent) return next(error);
+    const type = (error as { type?: unknown } | null)?.type;
+    if (type === 'entity.too.large') {
+      res.status(413).json(rpcError('The request body is too large.'));
+      return;
+    }
+    if (type === 'entity.parse.failed') {
+      res.status(400).json({
+        jsonrpc: '2.0',
+        error: { code: -32700, message: 'Parse error: the body is not JSON.' },
+        id: null,
+      });
+      return;
+    }
+    console.error('MCP request error:', error);
+    res.status(500).json(rpcError('Internal server error.'));
+  });
 
-  await new Promise<void>((resolve) => {
-    app.listen(options.port, options.host, () => {
-      console.error(`maxclicks MCP (http) listening on http://${options.host}:${options.port}/mcp`);
-      resolve();
+  const server = await new Promise<Server>((resolve, reject) => {
+    const listening: Server = app.listen(options.port, options.host, (error?: Error) => {
+      if (error) reject(error);
+      else resolve(listening);
     });
   });
+  console.error(`maxclicks MCP (http) listening on http://${options.host}:${options.port}/mcp`);
+
+  const drain = async (signal: string): Promise<void> => {
+    draining = true;
+    console.error(
+      `maxclicks MCP received ${signal}; draining for up to ${config.drainMilliseconds} ms.`
+    );
+    server.close();
+    server.closeIdleConnections();
+    sessions.closeStandaloneStreams();
+    if (activeRequests > 0)
+      await Promise.race([
+        new Promise<void>((resolve) => {
+          onDrained = resolve;
+        }),
+        delay(config.drainMilliseconds),
+      ]);
+    await sessions.closeAll();
+    server.closeAllConnections();
+    process.exit(0);
+  };
+  process.once('SIGTERM', () => void drain('SIGTERM'));
+  process.once('SIGINT', () => void drain('SIGINT'));
 }

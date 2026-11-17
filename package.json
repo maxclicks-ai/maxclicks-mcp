@@ -1,6 +1,7 @@
 {
   "name": "maxclicks-mcp",
-  "version": "2.0.0",
+  "version": "2.1.0",
+  "mcpName": "ai.maxclicks/mcp",
   "description": "The official Model Context Protocol server for the maxclicks Public API. Manage contacts, objects, events, email, webhooks, and workflows from any MCP client.",
   "type": "module",
   "bin": {
@@ -9,6 +10,8 @@
   "main": "./build/index.js",
   "files": [
     "build/**/*",
+    "!build/**/* [2-9]",
+    "!build/**/* [2-9].*",
     "README.md",
     "LICENSE"
   ],
@@ -32,13 +35,15 @@
     "sdk:link": "node scripts/link-sdk.mjs",
     "inspector": "node scripts/inspector.js",
     "check": "tsc --noEmit",
+    "check:tools": "node scripts/check-tools.mjs",
+    "check:parity": "node scripts/check-parity.mjs",
     "lint": "eslint src/**/*.ts",
     "lint:fix": "eslint src/**/*.ts --fix",
     "format": "prettier --write \"src/**/*.ts\"",
     "format:check": "prettier --check \"src/**/*.ts\"",
     "test": "echo 'No tests yet' && exit 0",
     "prepack": "npm run build",
-    "prepublishOnly": "npm run check"
+    "prepublishOnly": "npm run check && npm run build && node scripts/check-tools.mjs"
   },
   "author": "maxclicks",
   "license": "MIT",
@@ -51,10 +56,11 @@
   },
   "homepage": "https://github.com/maxclicks-ai/maxclicks-mcp#readme",
   "engines": {
-    "node": ">=18.0.0"
+    "node": ">=22.0.0"
   },
   "dependencies": {
-    "@modelcontextprotocol/sdk": "^1.19.1",
+    "@modelcontextprotocol/sdk": "^1.32.2",
+    "@prometheus-io/client": "^0.16.1",
     "cors": "^2.8.5",
     "express": "^5.1.0",
     "maxclicks": "^1.1.0",
@@ -72,6 +78,7 @@
     "eslint-config-prettier": "^10.1.8",
     "eslint-plugin-prettier": "^5.5.4",
     "prettier": "^3.6.2",
-    "typescript": "^5.7.2"
+    "typescript": "^5.7.2",
+    "yaml": "2.9.0"
   }
 }

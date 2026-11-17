@@ -1,23 +1,21 @@
 #!/usr/bin/env node
 import minimist from 'minimist';
+import { config } from './config.js';
 import { startHttp } from './transports/http.js';
 import { startStdio } from './transports/stdio.js';
 
 async function main(): Promise<void> {
   const argv = minimist(process.argv.slice(2));
-  const useHttp = Boolean(argv.http) || process.env.TRANSPORT === 'http';
-  const baseUrl =
-    (typeof argv['base-url'] === 'string' && argv['base-url']) ||
-    process.env.MAXCLICKS_BASE_URL ||
-    undefined;
+  const apiBaseUrl =
+    typeof argv['base-url'] === 'string' && argv['base-url'] ? argv['base-url'] : config.apiBaseUrl;
 
-  if (useHttp) {
-    const port = Number(argv.port ?? process.env.PORT ?? 7004);
-    const host = typeof argv.host === 'string' ? argv.host : (process.env.HOST ?? '0.0.0.0');
-    await startHttp({ port, host, baseUrl: baseUrl || undefined });
-  } else {
-    await startStdio({ baseUrl: baseUrl || undefined });
-  }
+  if (Boolean(argv.http) || config.transport === 'http')
+    await startHttp({
+      port: argv.port === undefined ? config.port : Number(argv.port),
+      host: typeof argv.host === 'string' ? argv.host : config.host,
+      apiBaseUrl,
+    });
+  else await startStdio({ apiBaseUrl });
 }
 
 main().catch((error) => {

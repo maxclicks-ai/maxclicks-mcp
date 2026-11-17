@@ -1,22 +1,52 @@
-import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
-import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import type { Maxclicks, RecordInput } from 'maxclicks';
-import { jsonResult, pageResult, runTool } from './helpers.js';
-import { limitField, offsetField, recordInputField, schemaField } from './shared.js';
+import type { ToolRegistry } from '../toolCalls.js';
+import { jsonResult, pageResult, runIdempotentTool, runTool } from './helpers.js';
+import {
+  idempotencyKeyField,
+  limitField,
+  offsetField,
+  readOnlyAnnotations,
+  recordInputField,
+  schemaField,
+} from './shared.js';
 
 const idField = z.string().describe('The record platform id.');
 const deletionOperationIdField = z
   .string()
-  .describe('The deletion `operationId` returned by delete_record.');
+  .describe('The deletion `operationId` that delete_record returned.');
 
-export function registerRecordTools(server: McpServer, client: () => Maxclicks): void {
+const listRecordsInput = z.object({ schema: schemaField, limit: limitField, offset: offsetField });
+const getRecordInput = z.object({ schema: schemaField, id: idField });
+const writeRecordInput = z.object({
+  schema: schemaField,
+  input: recordInputField,
+  idempotencyKey: idempotencyKeyField,
+});
+const updateRecordInput = z.object({ schema: schemaField, id: idField, input: recordInputField });
+const deleteRecordInput = z.object({
+  schema: schemaField,
+  id: idField,
+  idempotencyKey: idempotencyKeyField,
+});
+const recordDeletionInput = z.object({ operationId: deletionOperationIdField });
+const auditTrailInput = z.object({
+  schema: schemaField,
+  id: idField,
+  channel: z.enum(['email']).optional().describe('Only entries for this communication channel.'),
+  limit: limitField,
+  offset: offsetField,
+});
+
+export function registerRecordTools(server: ToolRegistry, client: () => Maxclicks): void {
   server.registerTool(
     'list_records',
     {
       title: 'List records',
-      description: 'List records (contacts or objects) in a schema, oldest first. Paginated.',
-      inputSchema: { schema: schemaField, limit: limitField, offset: offsetField },
+      description:
+        'List the records (contacts or objects) in a schema, oldest first, one page at a time.',
+      inputSchema: listRecordsInput,
+      annotations: readOnlyAnnotations,
     },
     (args) => runTool(async () => pageResult(await client().records.list(args.schema, args)))
   );
@@ -25,8 +55,9 @@ export function registerRecordTools(server: McpServer, client: () => Maxclicks):
     'get_record',
     {
       title: 'Get record',
-      description: 'Fetch one record by its platform id.',
-      inputSchema: { schema: schemaField, id: idField },
+      description: 'Get one record by its platform id.',
+      inputSchema: getRecordInput,
+      annotations: readOnlyAnnotations,
     },
     (args) => runTool(async () => jsonResult(await client().records.get(args.schema, args.id)))
   );
@@ -36,12 +67,18 @@ export function registerRecordTools(server: McpServer, client: () => Maxclicks):
     {
       title: 'Create record',
       description:
-        'Strictly create a record (fails if an identifier already exists). Contacts identify by userId, then email, then phone; objects by externalId. To create-or-update instead, use upsert_record.',
-      inputSchema: { schema: schemaField, input: recordInputField },
+        'Create a record, failing if one of its identifiers already exists. Contacts are identified by userId, then email, then phone; objects by externalId. A contact created without `subscriptions` starts unsubscribed; subscribing it requires `consent.source` (see `input`). To create or update instead, use upsert_record.',
+      inputSchema: writeRecordInput,
+      annotations: {
+        readOnlyHint: false,
+        destructiveHint: false,
+        idempotentHint: false,
+        openWorldHint: false,
+      },
     },
     (args) =>
-      runTool(async () =>
-        jsonResult(await client().records.create(args.schema, args.input as RecordInput))
+      runIdempotentTool(args.idempotencyKey, (idempotencyKey) =>
+        client().records.create(args.schema, args.input as RecordInput, { idempotencyKey })
       )
   );
 
@@ -50,12 +87,18 @@ export function registerRecordTools(server: McpServer, client: () => Maxclicks):
     {
       title: 'Upsert record',
       description:
-        'Create or update a record by identity. Contact match cascade: id, then userId, then email, then phone. Object match: id, then externalId. Skipped identifier updates are reported in warnings.',
-      inputSchema: { schema: schemaField, input: recordInputField },
+        'Create a record, or update the one its identifiers match; the values you send overwrite stored ones. Contacts match by id, then userId, then email, then phone; objects by id, then externalId. A contact created without `subscriptions` starts unsubscribed; subscribing it requires `consent.source` (see `input`). Identifier changes that were skipped come back as warnings.',
+      inputSchema: writeRecordInput,
+      annotations: {
+        readOnlyHint: false,
+        destructiveHint: true,
+        idempotentHint: false,
+        openWorldHint: false,
+      },
     },
     (args) =>
-      runTool(async () =>
-        jsonResult(await client().records.upsert(args.schema, args.input as RecordInput))
+      runIdempotentTool(args.idempotencyKey, (idempotencyKey) =>
+        client().records.upsert(args.schema, args.input as RecordInput, { idempotencyKey })
       )
   );
 
@@ -64,8 +107,14 @@ export function registerRecordTools(server: McpServer, client: () => Maxclicks):
     {
       title: 'Update record',
       description:
-        'Partially update a record by id. Only provided keys change; an explicit null clears a nullable field.',
-      inputSchema: { schema: schemaField, id: idField, input: recordInputField },
+        "Update a record by its platform id. Only the keys you send change, and an explicit null clears a nullable field. Adding `email` to a contact's `subscriptions` requires `consent.source` (see `input`).",
+      inputSchema: updateRecordInput,
+      annotations: {
+        readOnlyHint: false,
+        destructiveHint: true,
+        idempotentHint: false,
+        openWorldHint: false,
+      },
     },
     (args) =>
       runTool(async () =>
@@ -78,25 +127,19 @@ export function registerRecordTools(server: McpServer, client: () => Maxclicks):
     {
       title: 'Delete record',
       description:
-        'Request deletion of a record by its platform id. Deletion is asynchronous: returns the deletion operation (`operationId`, `status`, `canCancel`). Follow it with get_record_deletion; while `canCancel` is true, cancel_record_deletion stops it.',
-      inputSchema: {
-        schema: schemaField,
-        id: idField,
-        idempotencyKey: z
-          .string()
-          .min(1)
-          .optional()
-          .describe(
-            'Identifies this deletion request. To retry a request that failed or timed out, pass the idempotencyKey the earlier call returned. Omit it for a new request.'
-          ),
+        'Request the deletion of a record by its platform id. Deletion is asynchronous: the result is the deletion operation (`operationId`, `status`, `canCancel`). Follow it with get_record_deletion; while `canCancel` is true, cancel_record_deletion stops it.',
+      inputSchema: deleteRecordInput,
+      annotations: {
+        readOnlyHint: false,
+        destructiveHint: true,
+        idempotentHint: true,
+        openWorldHint: false,
       },
     },
     (args) =>
-      runTool(async () => {
-        const idempotencyKey = args.idempotencyKey ?? randomUUID();
-        const deletion = await client().records.delete(args.schema, args.id, { idempotencyKey });
-        return jsonResult({ idempotencyKey, ...deletion });
-      })
+      runIdempotentTool(args.idempotencyKey, (idempotencyKey) =>
+        client().records.delete(args.schema, args.id, { idempotencyKey })
+      )
   );
 
   server.registerTool(
@@ -104,8 +147,9 @@ export function registerRecordTools(server: McpServer, client: () => Maxclicks):
     {
       title: 'Get record deletion',
       description:
-        'Read the status of a record deletion: pending, blocked, completed or cancelled, with `canCancel` and an explanatory `message`.',
-      inputSchema: { operationId: deletionOperationIdField },
+        "Read a record deletion's status: pending, blocked, completed or cancelled, with `canCancel` and a `message` that explains it.",
+      inputSchema: recordDeletionInput,
+      annotations: readOnlyAnnotations,
     },
     (args) => runTool(async () => jsonResult(await client().records.getDeletion(args.operationId)))
   );
@@ -115,8 +159,14 @@ export function registerRecordTools(server: McpServer, client: () => Maxclicks):
     {
       title: 'Cancel record deletion',
       description:
-        'Cancel a record deletion before the record is removed. Only possible while the deletion reports `canCancel: true`.',
-      inputSchema: { operationId: deletionOperationIdField },
+        'Cancel a record deletion before the record is removed. Possible only while the deletion reports `canCancel: true`.',
+      inputSchema: recordDeletionInput,
+      annotations: {
+        readOnlyHint: false,
+        destructiveHint: false,
+        idempotentHint: true,
+        openWorldHint: false,
+      },
     },
     (args) =>
       runTool(async () => jsonResult(await client().records.cancelDeletion(args.operationId)))
@@ -127,14 +177,9 @@ export function registerRecordTools(server: McpServer, client: () => Maxclicks):
     {
       title: 'Get contact audit trail',
       description:
-        'List a contact consent and communication audit trail, newest first. Contact schemas only.',
-      inputSchema: {
-        schema: schemaField,
-        id: idField,
-        channel: z.enum(['email']).optional().describe('Filter by communication channel.'),
-        limit: limitField,
-        offset: offsetField,
-      },
+        "List a contact's consent and communication audit trail, newest first: each subscription change with who made it and its consent context. Contact schemas only.",
+      inputSchema: auditTrailInput,
+      annotations: readOnlyAnnotations,
     },
     (args) =>
       runTool(async () =>

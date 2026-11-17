@@ -1,19 +1,20 @@
 import { z } from 'zod';
-import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import type { Maxclicks } from 'maxclicks';
+import type { ToolRegistry } from '../toolCalls.js';
 import { jsonResult, pageResult, runTool } from './helpers.js';
-import { limitField, offsetField } from './shared.js';
+import { pageInput, readOnlyAnnotations } from './shared.js';
 
-const idField = z.string().describe('The domain id.');
+const domainInput = z.object({ id: z.string().describe('The domain id.') });
 
-export function registerDomainTools(server: McpServer, client: () => Maxclicks): void {
+export function registerDomainTools(server: ToolRegistry, client: () => Maxclicks): void {
   server.registerTool(
     'list_domains',
     {
       title: 'List domains',
       description:
-        'List the space sending domains, newest first. Items omit DNS records; call get_domain for the DNS records.',
-      inputSchema: { limit: limitField, offset: offsetField },
+        "List the workspace's sending domains, newest first. Items omit DNS records; get_domain returns them.",
+      inputSchema: pageInput,
+      annotations: readOnlyAnnotations,
     },
     (args) => runTool(async () => pageResult(await client().domains.list(args)))
   );
@@ -22,8 +23,10 @@ export function registerDomainTools(server: McpServer, client: () => Maxclicks):
     'get_domain',
     {
       title: 'Get domain',
-      description: 'Fetch a domain by id, including its live-checked DNS records.',
-      inputSchema: { id: idField },
+      description:
+        'Get a sending domain by id, with its DNS records and their live verification status.',
+      inputSchema: domainInput,
+      annotations: readOnlyAnnotations,
     },
     (args) => runTool(async () => jsonResult(await client().domains.get(args.id)))
   );
