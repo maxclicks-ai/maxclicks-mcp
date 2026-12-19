@@ -10,20 +10,11 @@ import {
   readOnlyAnnotations,
 } from './shared.js';
 
-/** Every Public API suppression endpoint requires the Admin permission, reads included. */
-export const adminToolNames: ReadonlySet<string> = new Set([
-  'list_suppressions',
-  'create_suppression',
-  'delete_suppression',
-  'batch_create_suppressions',
-  'batch_delete_suppressions',
-]);
-
 const identifierField = z.string().describe('The email address to suppress.');
 const reasonField = z
   .enum(['manual', 'legal'])
   .describe(
-    'Why the address is suppressed. Only "manual" and "legal" can be created through the API.'
+    'Why the address is suppressed. Only "manual" and "legal" can be created through the API. Choose "legal" for a stop that no key, connected app or integration may lift: only a member lifts it, in the app.'
   );
 const notesField = z
   .string()
@@ -90,7 +81,7 @@ export function registerSuppressionTools(server: ToolRegistry, client: () => Max
     'delete_suppression',
     {
       title: 'Delete suppression',
-      description: `Remove a suppression by id, so the address can be emailed again. ${adminPermissionSentence}`,
+      description: `Remove a manual suppression by id, so the address can be emailed again. Only a manual suppression is removed: a legal one, an unsubscribe, a bounce, a complaint or an erasure stop answers suppression_reason_not_removable, because only a workspace member lifts a legal suppression, in the app, on the contact's page. It needs the Write permission as well as Admin (permission_required otherwise). ${adminPermissionSentence}`,
       inputSchema: deleteSuppressionInput,
       annotations: {
         readOnlyHint: false,
@@ -130,7 +121,7 @@ export function registerSuppressionTools(server: ToolRegistry, client: () => Max
     'batch_delete_suppressions',
     {
       title: 'Delete suppressions (batch)',
-      description: `Remove 1 to 100 suppressions by id, each checked like a single removal, so those addresses can be emailed again. Returns a result per item and a summary. ${adminPermissionSentence}`,
+      description: `Remove 1 to 100 manual suppressions by id, each checked like a single removal, so those addresses can be emailed again. Any other reason fails its item with suppression_reason_not_removable: only a workspace member lifts a legal suppression, in the app. It needs the Write permission as well as Admin. Returns a result per item and a summary. ${adminPermissionSentence}`,
       inputSchema: batchDeleteSuppressionsInput,
       annotations: {
         readOnlyHint: false,

@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import type { CallToolResult } from '@modelcontextprotocol/sdk/types.js';
-import { MaxclicksError } from 'maxclicks';
+import { MaxclicksError, MaxclicksSpendCapError } from 'maxclicks';
 import { recordUpstreamError } from '../metrics.js';
 import { currentToolCall } from '../toolCalls.js';
 
@@ -16,7 +16,8 @@ export function pageResult(page: { data: unknown; pagination: unknown }): CallTo
 
 /**
  * Runs a tool body, converting a thrown error into a structured error result: status, code, type, message,
- * the request id to quote to support, and the API's structured detail (`issues`, `approval`).
+ * the request id to quote to support, and the API's structured detail (`issues`, `approval`, and on a cap refusal
+ * `spendCap` with `resetsAt`).
  */
 export async function runTool(
   run: () => Promise<CallToolResult>,
@@ -36,17 +37,20 @@ export async function runTool(
 
 /**
  * Runs a write the API deduplicates by `Idempotency-Key`. The key is generated when the caller omits it, and
- * it is returned on success and on failure, so a retry after a timeout can reuse it.
+ * it is returned on success and on failure, so a retry after a timeout can reuse it. `attachments` adds content
+ * after the JSON answer, such as an image.
  */
-export function runIdempotentTool(
+export function runIdempotentTool<Answer extends object>(
   providedKey: string | undefined,
-  run: (idempotencyKey: string) => Promise<object>
+  run: (idempotencyKey: string) => Promise<Answer>,
+  attachments: (answer: Answer) => Promise<CallToolResult['content']> = async () => []
 ): Promise<CallToolResult> {
   const idempotencyKey = providedKey ?? randomUUID();
-  return runTool(
-    async () => jsonResult({ idempotencyKey, ...(await run(idempotencyKey)) }),
-    idempotencyKey
-  );
+  return runTool(async () => {
+    const answer = await run(idempotencyKey);
+    const result = jsonResult({ idempotencyKey, ...answer });
+    return { content: [...result.content, ...(await attachments(answer))] };
+  }, idempotencyKey);
 }
 
 function describeError(error: unknown): {
@@ -56,7 +60,9 @@ function describeError(error: unknown): {
   message: string;
   requestId: string | null;
   issues: unknown;
-  approval: unknown;
+  approval?: unknown;
+  spendCap?: unknown;
+  resetsAt?: string | null;
 } {
   if (!(error instanceof MaxclicksError))
     return {
@@ -66,7 +72,6 @@ function describeError(error: unknown): {
       message: error instanceof Error ? error.message : String(error),
       requestId: null,
       issues: null,
-      approval: null,
     };
 
   const body = readErrorBody(error.raw);
@@ -80,7 +85,10 @@ function describeError(error: unknown): {
       error.headers?.['x-request-id'] ??
       null,
     issues: body?.issues ?? null,
-    approval: body?.approval ?? null,
+    ...(body?.approval ? { approval: body.approval } : {}),
+    ...(error instanceof MaxclicksSpendCapError
+      ? { spendCap: body?.spendCap ?? null, resetsAt: error.resetsAt }
+      : {}),
   };
 }
 

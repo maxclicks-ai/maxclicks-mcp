@@ -7,9 +7,6 @@ import { listTools } from './listTools.mjs';
 const hints = ['readOnlyHint', 'destructiveHint', 'idempotentHint', 'openWorldHint'];
 const methods = ['get', 'put', 'post', 'patch', 'delete'];
 
-/** Tools that serve more than one operation, or none, each with the reason; every other tool maps to one operation. */
-const compositeTools = new Map();
-
 const specPath = process.argv[2]
   ? resolve(process.argv[2])
   : fileURLToPath(new URL('../../maxclicks-openapi/openapi.yaml', import.meta.url));
@@ -27,8 +24,19 @@ const resolveReference = (value) =>
     : value;
 const camelCase = (name) => name.replace(/[_-]([a-z])/g, (_match, letter) => letter.toUpperCase());
 
+/**
+ * Tools that serve an operation beside its registry tool, from the registry's compositeTools, each with the
+ * operation, its annotations and the reason; every other tool maps to exactly one operation.
+ */
+const compositeTools = new Map(Object.entries(spec['x-maxclicks-registry']?.compositeTools ?? {}));
+
 const { tools } = await listTools();
 const toolsByName = new Map(tools.map((tool) => [tool.name, tool]));
+const operationsById = new Map();
+for (const [path, item] of Object.entries(spec.paths ?? {}))
+  for (const method of methods)
+    if (item?.[method]?.operationId)
+      operationsById.set(item[method].operationId, { path, method, item, operation: item[method] });
 const operationsByTool = new Map();
 let operationCount = 0;
 
@@ -78,9 +86,45 @@ for (const [path, item] of Object.entries(spec.paths ?? {}))
     }
   }
 
+for (const [name, composite] of compositeTools) {
+  const tool = toolsByName.get(name);
+  if (tool === undefined) {
+    report(`compositeTools lists ${name}, which the server does not register.`);
+    continue;
+  }
+  if (typeof composite?.reason !== 'string' || composite.reason.trim() === '')
+    report(`compositeTools lists ${name} without a reason.`);
+  const target = operationsById.get(composite?.operation);
+  if (target === undefined) {
+    report(`compositeTools lists ${name} for ${composite?.operation}, which is not an operation.`);
+    continue;
+  }
+  for (const hint of hints)
+    if (composite.mcpAnnotations?.[hint] !== tool.annotations?.[hint])
+      report(
+        `compositeTools.${name}.mcpAnnotations.${hint} is ${composite.mcpAnnotations?.[hint]}, but ${name} declares ${tool.annotations?.[hint]}.`
+      );
+  const keyed = [...(target.item.parameters ?? []), ...(target.operation.parameters ?? [])]
+    .map(resolveReference)
+    .some(
+      (parameter) =>
+        parameter?.in === 'header' && parameter.name.toLowerCase() === 'idempotency-key'
+    );
+  if (keyed && tool.inputSchema?.properties?.idempotencyKey === undefined)
+    report(
+      `${composite.operation} accepts Idempotency-Key, but ${name} has no idempotencyKey input.`
+    );
+}
+
 for (const tool of tools) {
   const operations = operationsByTool.get(tool.name) ?? [];
-  if (compositeTools.has(tool.name)) continue;
+  if (compositeTools.has(tool.name)) {
+    if (operations.length > 0)
+      report(
+        `The MCP tool ${tool.name} is a composite tool but an x-maxclicks.mcp names it; remove it from compositeTools.`
+      );
+    continue;
+  }
   if (operations.length === 0)
     report(
       `The MCP tool ${tool.name} maps to no operation; name it in an x-maxclicks.mcp or list it as a composite tool.`

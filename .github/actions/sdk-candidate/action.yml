@@ -1,0 +1,21 @@
+name: Install v1 SDK candidate
+description: Test against the pinned Node SDK until the lockfile includes its registry release.
+runs:
+  using: composite
+  steps:
+    - id: sdk
+      shell: bash
+      run: node -p "'version=' + require('./node_modules/maxclicks/package.json').version" >> "$GITHUB_OUTPUT"
+    - uses: actions/checkout@v4
+      if: steps.sdk.outputs.version == '1.1.0'
+      with:
+        repository: maxclicks-ai/maxclicks-node
+        ref: be6538925af2efc7258c3058d7ffd75fa7bac205
+        path: .sdk
+        persist-credentials: false
+    - if: steps.sdk.outputs.version == '1.1.0'
+      shell: bash
+      run: |
+        npm ci --prefix .sdk --ignore-scripts --no-audit --no-fund
+        (cd .sdk && npm pack)
+        npm install --no-save --ignore-scripts --no-audit --no-fund ./.sdk/maxclicks-1.2.0.tgz

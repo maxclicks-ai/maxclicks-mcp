@@ -203,7 +203,7 @@ export async function startHttp(options: {
     }
   };
 
-  /** OAuth scopes narrow a connection, and suppressions need Admin, so a client is told to step up first. */
+  /** OAuth scopes narrow a connection, and the Admin tools need Admin, so a client is told to step up first. */
   const challengeMissingAdminScope = (res: Response, credential: Credential): boolean => {
     if (credential.oauth === null || credential.oauth.scopes.includes('admin')) return false;
     const scopes = config.scopes.supported.filter(
@@ -214,11 +214,11 @@ export async function startHttp(options: {
       .status(403)
       .set(
         'WWW-Authenticate',
-        `Bearer error="insufficient_scope", scope="${scopes.join(' ')}", resource_metadata="${resourceMetadataUrl}", error_description="Suppression tools require the admin scope."`
+        `Bearer error="insufficient_scope", scope="${scopes.join(' ')}", resource_metadata="${resourceMetadataUrl}", error_description="This tool requires the admin scope."`
       )
       .json(
         rpcError(
-          "Suppression tools need the Admin permission, which this connection was not granted. Connect again and grant Admin, or use an admin's API key."
+          "This tool manages suppressions, erasure or API keys and needs the Admin permission, which this connection was not granted. Connect again and grant Admin, or use an admin's API key."
         )
       );
     return true;

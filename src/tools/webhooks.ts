@@ -124,7 +124,7 @@ export function registerWebhookTools(server: ToolRegistry, client: () => Maxclic
     {
       title: 'Update webhook',
       description:
-        "Update a webhook's url, email event types, condition or status. Its trigger and schema cannot change.",
+        "Update a webhook's url, email event types, condition or status. Its trigger and schema cannot change. Starting a webhook (status live), or changing a live webhook's url, email event types or condition takes effect immediately.",
       inputSchema: updateWebhookInput,
       annotations: {
         readOnlyHint: false,

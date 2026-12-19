@@ -18,6 +18,12 @@ function readWholeNumber(name: string, fallback: number, minimum = 1): number {
   return number;
 }
 
+function readBelow(name: string, fallback: number, limit: number): number {
+  const value = readWholeNumber(name, fallback);
+  if (value >= limit) throw new Error(`${name} must be below ${limit}.`);
+  return value;
+}
+
 function readList(name: string): readonly string[] | null {
   const value = readText(name);
   if (value === null) return null;
@@ -148,6 +154,18 @@ export const config = {
     // Below the 100 seconds after which Cloudflare cuts a proxied request that has sent no bytes.
     timeoutMilliseconds: readWholeNumber('MCP_API_TIMEOUT_MILLISECONDS', 85 * 1000),
     maximumRetries: readWholeNumber('MCP_API_MAXIMUM_RETRIES', 2, 0),
+  },
+
+  templateGeneration: {
+    // A generation tool waits for its job inside the call, and the whole call must end below the 100 seconds after
+    // which Cloudflare cuts a proxied request that has sent no bytes; past the wait it returns the generation id.
+    waitMilliseconds: readBelow('MCP_TEMPLATE_GENERATION_WAIT_MILLISECONDS', 75 * 1000, 95 * 1000),
+    pollIntervalMilliseconds: readWholeNumber(
+      'MCP_TEMPLATE_GENERATION_POLL_INTERVAL_MILLISECONDS',
+      3 * 1000
+    ),
+    thumbnailMaximumBytes: readWholeNumber('MCP_THUMBNAIL_MAXIMUM_BYTES', 512 * 1024),
+    thumbnailTimeoutMilliseconds: readWholeNumber('MCP_THUMBNAIL_TIMEOUT_MILLISECONDS', 5 * 1000),
   },
 
   credentials: {
